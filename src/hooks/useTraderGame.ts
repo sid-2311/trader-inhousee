@@ -16,6 +16,7 @@ import {
 import { isAllowedOrigin, getSafeTargetOrigin, validateHouseEdge, validateEconomicsVersion } from '@/lib/security';
 import { soundManager } from '@/lib/sound';
 import { TraderRoundEngine } from '@/lib/traderEngine';
+import { isLive, liveCall, startLiveSession } from '@/lib/vortex';
 
 const STANDALONE_INITIAL_BALANCE = 1250.0;
 const STORAGE_STANDALONE_BALANCE = 'trader_standalone_balance';
@@ -29,6 +30,26 @@ const MOCK_NAMES = [
   'Alex_M', 'Ryan_K', 'Sam_T', 'Elena_R', 'Marcus_B',
   'David_L', 'Chloe_S', 'Leo_V', 'Sophia_P', 'Lucas_D'
 ];
+
+interface LivePosition {
+  slot: SlotId;
+  status: 'active' | 'cashed' | 'lost';
+  amount: number;
+  multiplier: number | null;
+  payout: number | null;
+}
+
+interface LiveTick {
+  phase: 'live' | 'crashed';
+  step?: number;
+  steps: number[];
+  crash: number | null;
+  positions: LivePosition[];
+  balance: number;
+}
+
+/** How often the chart asks the server for the latest bar during real play. */
+const LIVE_TICK_MS = 300;
 
 export interface UseTraderGameOptions {
   forceEmbedded?: boolean;
@@ -113,6 +134,14 @@ export function useTraderGame(options?: UseTraderGameOptions) {
   const roundStartTimeRef = useRef<number>(0);
   const stepCountRef = useRef<number>(0);
 
+  // Real play: the server holds the market, so the chart shows only bars that have happened.
+  const liveRef = useRef<boolean>(false);
+  const liveRoundRef = useRef<string | null>(null);
+  const livePendingRef = useRef<Set<Promise<unknown>>>(new Set());
+  const liveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const limitsRef = useRef<{ min: number; max: number }>({ min: 0.1, max: 500 });
+  const [liveError, setLiveError] = useState<string | null>(null);
+
   const slot1Ref = useRef<BetSlotState>(slot1);
   const slot2Ref = useRef<BetSlotState>(slot2);
   const cashOutRef = useRef<(slotId: SlotId) => void>(() => {});
@@ -152,7 +181,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
 
   // PostMessage Dispatcher
   const postToHost = useCallback((msg: TraderOutboundMessage) => {
-    if (typeof window === 'undefined' || !window.parent || window.parent === window) {
+    if (liveRef.current || typeof window === 'undefined' || !window.parent || window.parent === window) {
       return;
     }
     const targetOrigin = getSafeTargetOrigin(detectedOriginRef.current);
@@ -171,6 +200,8 @@ export function useTraderGame(options?: UseTraderGameOptions) {
 
   // Generate simulated players for the round
   const createSimulatedTraders = useCallback((): SimulatedTrader[] => {
+    // Made-up players are for the demo only; real play never shows them.
+    if (liveRef.current) return [];
     const count = 5 + Math.floor(Math.random() * 4);
     const shuffled = [...MOCK_NAMES].sort(() => Math.random() - 0.5).slice(0, count);
 
@@ -201,6 +232,10 @@ export function useTraderGame(options?: UseTraderGameOptions) {
       cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = null;
     }
+    if (liveTimerRef.current !== null) {
+      clearInterval(liveTimerRef.current);
+      liveTimerRef.current = null;
+    }
   }, []);
 
   // Clean all timers on unmount
@@ -217,7 +252,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
     setFinalMultiplier(crashMultiplier);
 
     const finishedEngine = engineRef.current;
-    if (finishedEngine) {
+    if (finishedEngine && !liveRef.current) {
       setLastRoundFairness({
         roundId: finishedEngine.getRoundId(),
         seed: finishedEngine.getSeed(),
@@ -408,14 +443,101 @@ export function useTraderGame(options?: UseTraderGameOptions) {
     animationFrameRef.current = requestAnimationFrame(loop);
   }, [emit, handleMarketCrash]);
 
+  // Real play: a bet the server has settled, by a cash out here or automatically there
+  const markCashedOut = useCallback(
+    (slotId: SlotId, position: LivePosition) => {
+      const multiplier = position.multiplier ?? 0;
+      const payout = position.payout ?? 0;
+      const ref = slotId === 'slot1' ? slot1Ref : slot2Ref;
+      ref.current.status = 'CASHED_OUT';
+      const update = (prev: BetSlotState): BetSlotState => ({ ...prev, status: 'CASHED_OUT', cashedMultiplier: multiplier, payout });
+      if (slotId === 'slot1') setSlot1(update);
+      else setSlot2(update);
+      soundManager.playCashout();
+      emit({ type: 'bet_cashed_out', roundId: roundIdRef.current, slotId, amount: position.amount, multiplier, payout });
+    },
+    [emit]
+  );
+
+  // Real play: follow the server's market until it ends
+  const startLiveLoop = useCallback(
+    (serverRound: string) => {
+      const startedAt = performance.now();
+      let busy = false;
+      let lastBar = 1;
+
+      const timer = setInterval(async () => {
+        const elapsedSeconds = (performance.now() - startedAt) / 1000;
+        const stepFraction = (elapsedSeconds % STEP_SECONDS) / STEP_SECONDS;
+        setStepDotsLeft(Math.max(1, DOTS_PER_STEP - Math.floor(stepFraction * DOTS_PER_STEP)));
+
+        if (busy) return;
+        busy = true;
+        try {
+          const tick = await liveCall<LiveTick>('/play/trader/tick', { roundId: serverRound });
+          if (phaseRef.current !== 'LIVE' || liveTimerRef.current !== timer) return;
+
+          setBalance(tick.balance);
+          balanceRef.current = tick.balance;
+          for (const position of tick.positions) {
+            const slot = position.slot === 'slot1' ? slot1Ref.current : slot2Ref.current;
+            if (position.status === 'cashed' && slot.status === 'ACTIVE') markCashedOut(position.slot, position);
+          }
+
+          const stepCount = tick.steps.length - 1;
+          if (stepCount !== stepCountRef.current && tick.phase === 'live') {
+            stepCountRef.current = stepCount;
+            lastBar = tick.steps[stepCount];
+            currentMultiplierRef.current = lastBar;
+            setCurrentMultiplier(lastBar);
+            setTrajectory(tick.steps.map((multiplier, k) => ({ t: k * STEP_SECONDS, multiplier })));
+            soundManager.playTick(lastBar);
+            emit({ type: 'round_step', roundId: roundIdRef.current, stepIndex: stepCount, multiplier: lastBar });
+          }
+
+          if (tick.phase === 'crashed') {
+            clearInterval(timer);
+            liveTimerRef.current = null;
+            liveRoundRef.current = null;
+            const crash = tick.crash ?? lastBar;
+            currentMultiplierRef.current = crash;
+            setCurrentMultiplier(crash);
+            handleMarketCrash(crash, crash);
+          }
+        } catch (err) {
+          setLiveError((err as Error).message);
+        } finally {
+          busy = false;
+        }
+      }, LIVE_TICK_MS);
+      liveTimerRef.current = timer;
+    },
+    [emit, handleMarketCrash, markCashedOut]
+  );
+
   // Launch the live round
-  const launchLiveRound = useCallback(() => {
+  const launchLiveRound = useCallback(async () => {
     setPhase('LIVE');
+    if (liveRef.current) {
+      // Bets still on their way to the server belong to this round.
+      await Promise.all(livePendingRef.current);
+      const serverRound = liveRoundRef.current;
+      if (serverRound) {
+        try {
+          await liveCall('/play/trader/launch', { roundId: serverRound });
+          startLiveLoop(serverRound);
+        } catch (err) {
+          setLiveError((err as Error).message);
+        }
+        return;
+      }
+    }
+    // Nobody has a bet in this round: the chart is only a display.
     if (engineRef.current) {
       engineRef.current.startLive();
     }
     startSimulationLoop();
-  }, [setPhase, startSimulationLoop]);
+  }, [setPhase, startSimulationLoop, startLiveLoop]);
 
   // Initialize a completely new round with clean roundId and economics snapshot
   const initNewRound = useCallback((overrideEconomics?: TraderEconomics) => {
@@ -475,6 +597,33 @@ export function useTraderGame(options?: UseTraderGameOptions) {
     setIsEmbedded(embedded);
     isEmbeddedRef.current = embedded;
     setSoundMuted(soundManager.isMuted());
+
+    if (isLive()) {
+      liveRef.current = true;
+      setIsEmbedded(true);
+      isEmbeddedRef.current = true;
+      setBalance(0);
+      balanceRef.current = 0;
+      setIsInitialized(false);
+      isInitializedRef.current = false;
+      startLiveSession()
+        .then((s) => {
+          limitsRef.current = { min: s.game.minBet, max: s.game.maxBet };
+          setBalance(s.balance);
+          balanceRef.current = s.balance;
+          setCurrency(s.currency);
+          setPlayerName(s.player.username);
+          const econ: TraderEconomics = { houseEdge: Number((100 - s.game.rtp).toFixed(2)), version: 1 };
+          currentEconomicsRef.current = econ;
+          nextEconomicsRef.current = econ;
+          setEconomics(econ);
+          setIsInitialized(true);
+          isInitializedRef.current = true;
+        })
+        .catch((err: Error) => setLiveError(err.message));
+      initNewRound();
+      return clearRoundTimers;
+    }
 
     if (embedded) {
       // In embedded mode, balance is NOT loaded from localStorage and defaults to 0 until BETADRiX_TRADER_INIT
@@ -569,7 +718,10 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         return;
       }
       const roundedAmount = Number(amount.toFixed(2));
-      if (roundedAmount < 0.1 || roundedAmount > 500) return;
+      if (roundedAmount < limitsRef.current.min || roundedAmount > limitsRef.current.max) {
+        if (liveRef.current) setLiveError(`Bets are ${limitsRef.current.min} to ${limitsRef.current.max}.`);
+        return;
+      }
 
       // Validate against current balance
       if (roundedAmount > balanceRef.current) {
@@ -592,7 +744,41 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         else setSlot2(updater);
       };
 
-      if (isEmbeddedRef.current) {
+      if (liveRef.current) {
+        // REAL PLAY: the server takes the bet and, once the round starts, owns the outcome
+        const ref = slotId === 'slot1' ? slot1Ref : slot2Ref;
+        ref.current = { ...ref.current, amount: roundedAmount, status: 'BET_PENDING', requestId, transactionId, roundId: activeRound };
+        updateSlot((prev) => ({ ...prev, amount: roundedAmount, status: 'BET_PENDING', requestId, transactionId, roundId: activeRound }));
+        setLiveError(null);
+
+        const request = liveCall<{ roundId: string; balance: number }>('/play/trader/bet', {
+          amount: roundedAmount,
+          slot: slotId,
+          autoCashout: slot.autoCashoutEnabled ? slot.autoCashoutMultiplier : null,
+        })
+          .then((r) => {
+            pendingRequestsRef.current.delete(requestId);
+            liveRoundRef.current = r.roundId;
+            setBalance(r.balance);
+            balanceRef.current = r.balance;
+            activeWagersRef.current.set(requestId, { roundId: activeRound, slotId, amount: roundedAmount });
+            ref.current.status = 'ACTIVE';
+            updateSlot((prev) => ({ ...prev, status: 'ACTIVE' }));
+            soundManager.playBetAccepted();
+            emit({ type: 'bet_placed', roundId: activeRound, slotId, amount: roundedAmount });
+          })
+          .catch((err: Error) => {
+            pendingRequestsRef.current.delete(requestId);
+            ref.current.status = 'EMPTY';
+            ref.current.requestId = null;
+            updateSlot((prev) => ({ ...prev, status: 'EMPTY', requestId: null }));
+            setLiveError(err.message);
+          })
+          .finally(() => {
+            livePendingRef.current.delete(request);
+          });
+        livePendingRef.current.add(request);
+      } else if (isEmbeddedRef.current) {
         // EMBEDDED MODE: Request authoritative deduction from BETADRiX host
         updateSlot((prev) => ({
           ...prev,
@@ -653,6 +839,29 @@ export function useTraderGame(options?: UseTraderGameOptions) {
       // 2. Position must be strictly ACTIVE
       if (slot.status !== 'ACTIVE' || !slot.requestId || !slot.roundId) return;
 
+      if (liveRef.current) {
+        const serverRound = liveRoundRef.current;
+        if (!serverRound) return;
+        slot.status = 'CASHOUT_PENDING';
+        const update = (status: BetSlotState['status']) => (prev: BetSlotState): BetSlotState => ({ ...prev, status });
+        if (slotId === 'slot1') setSlot1(update('CASHOUT_PENDING'));
+        else setSlot2(update('CASHOUT_PENDING'));
+        liveCall<{ position: LivePosition; balance: number }>('/play/trader/cashout', { roundId: serverRound, slot: slotId })
+          .then((r) => {
+            setBalance(r.balance);
+            balanceRef.current = r.balance;
+            markCashedOut(slotId, r.position);
+          })
+          .catch((err: Error) => {
+            // Refused by the server, for example just after a crash: the bet stays open.
+            slot.status = 'ACTIVE';
+            if (slotId === 'slot1') setSlot1(update('ACTIVE'));
+            else setSlot2(update('ACTIVE'));
+            setLiveError(err.message);
+          });
+        return;
+      }
+
       // Authoritative cashout from simulation engine
       const outcome = engineRef.current.cashout(slotId, slot.amount);
       if (!outcome.success) return;
@@ -712,7 +921,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         activeWagersRef.current.delete(reqId);
       }
     },
-    [emit, postToHost]
+    [emit, postToHost, markCashedOut]
   );
 
   useEffect(() => {
@@ -721,7 +930,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
 
   // Update Slot Amount
   const setSlotAmount = useCallback((slotId: SlotId, amount: number) => {
-    const clamped = Math.max(0.1, Math.min(500, Number(amount.toFixed(2))));
+    const clamped = Math.max(limitsRef.current.min, Math.min(limitsRef.current.max, Number(amount.toFixed(2))));
     if (slotId === 'slot1') {
       setSlot1((prev) => ({ ...prev, amount: clamped }));
     } else {
@@ -1003,6 +1212,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
     stepDotsLeft,
     playerName,
     lastRoundFairness,
+    liveError,
     subscribe,
     placeBet,
     cashOut,

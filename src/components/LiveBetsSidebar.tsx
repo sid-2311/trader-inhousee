@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import { useIsLive } from '@/lib/vortex';
 import { Avatar, BRAND_NAME, PillTabs, ShieldIcon, formatMoney, maskName, multiplierColor } from './ui';
 
 export interface BetRow {
@@ -23,6 +24,7 @@ interface LiveBetsSidebarProps {
 }
 
 export const LiveBetsSidebar: React.FC<LiveBetsSidebarProps> = ({ liveRows, previousRows, topRows, currency }) => {
+  const live = useIsLive();
   const [tab, setTab] = useState<SidebarTab>('live');
   const rows = tab === 'live' ? liveRows : tab === 'previous' ? previousRows : topRows;
 
@@ -105,6 +107,7 @@ export const LiveBetsSidebar: React.FC<LiveBetsSidebarProps> = ({ liveRows, prev
         </div>
       </div>
 
+      {!live && (
       <footer className="flex items-center justify-between pt-2 border-t border-white/5 text-[11px] text-[#9A9A9A]">
         <span className="flex items-center gap-1.5">
           <ShieldIcon className="w-3.5 h-3.5 text-[#28C76F]" />
@@ -114,6 +117,7 @@ export const LiveBetsSidebar: React.FC<LiveBetsSidebarProps> = ({ liveRows, prev
           Powered by <span className="font-bold text-white/80">{BRAND_NAME}</span>
         </span>
       </footer>
+      )}
     </aside>
   );
 };

@@ -60,6 +60,7 @@ export const TraderGame: React.FC<TraderGameProps> = ({ forceEmbedded }) => {
     stepDotsLeft,
     playerName,
     lastRoundFairness,
+    liveError,
     subscribe,
     placeBet,
     cashOut,
@@ -253,6 +254,12 @@ export const TraderGame: React.FC<TraderGameProps> = ({ forceEmbedded }) => {
           </div>
         </main>
       </div>
+
+      {liveError && (
+        <p role="alert" className="fixed z-50 top-4 left-1/2 -translate-x-1/2 rounded-full bg-red-600/90 px-4 py-1.5 text-sm text-white shadow-2xl">
+          {liveError}
+        </p>
+      )}
 
       {toast && (
         <div

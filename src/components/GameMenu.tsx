@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useIsLive } from '@/lib/vortex';
 import { Avatar, CloseIcon, GAME_NAME, MAX_BET, MIN_BET, Toggle, formatMoney, multiplierColor } from './ui';
 
 export interface BetHistoryEntry {
@@ -101,6 +102,7 @@ export const GameMenu: React.FC<GameMenuProps> = ({
   lastRound,
   currency,
 }) => {
+  const live = useIsLive();
   const [modal, setModal] = useState<ModalId | null>(null);
   const closeModal = React.useCallback(() => setModal(null), []);
 
@@ -245,8 +247,14 @@ export const GameMenu: React.FC<GameMenuProps> = ({
             <li>The round ends with a crash at a random step. Any bet still open is lost.</li>
             <li>A bet placed while a round is running is queued for the next round and can be cancelled until then.</li>
             <li>Auto play places bets for the chosen number of rounds and stops early when a stop condition is met.</li>
-            <li>If your connection drops while a bet is open, the game tries to cash it out automatically.</li>
-            <li>{GAME_NAME} is a demo game played with virtual credits only.</li>
+            {live ? (
+              <li>If your connection drops while a bet is open, an automatic cash out you set still applies. Without one, the bet stays open until the crash.</li>
+            ) : (
+              <>
+                <li>If your connection drops while a bet is open, the game tries to cash it out automatically.</li>
+                <li>{GAME_NAME} is a demo game played with virtual credits only.</li>
+              </>
+            )}
           </ul>
         </Modal>
       )}
