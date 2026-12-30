@@ -166,6 +166,16 @@ npm run dev
 - Embedded Game: `http://localhost:3000/embed`
 - BETADRiX Simulator: `http://localhost:3000/test-embed.html`
 
+### Real play
+
+The provider's server opens the game at `/embed` with `?token=&api=&currency=`; then that server holds the balance and decides
+every result. Set these when building, and build again after a change:
+
+| Variable | What it does |
+| --- | --- |
+| `NEXT_PUBLIC_LIVE_ONLY=true` | No free demo: opened without a token the page only shows "Open this game from your casino site." |
+| `NEXT_PUBLIC_API_ORIGIN=https://api.your-domain.com` | The only server the player's token may be sent to. Without it the page accepts the one in the address. |
+
 ### Type Check & Build:
 ```bash
 npx tsc --noEmit

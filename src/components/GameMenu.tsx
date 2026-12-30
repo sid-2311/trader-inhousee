@@ -137,7 +137,7 @@ export const GameMenu: React.FC<GameMenuProps> = ({
             </div>
 
             <nav className="border-t border-white/5 py-1">
-              {MENU_ITEMS.map((item) => (
+              {MENU_ITEMS.filter((item) => !live || item.id !== 'fair').map((item) => (
                 <button
                   key={item.id}
                   type="button"

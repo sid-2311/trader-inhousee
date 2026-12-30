@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Inter, Geist_Mono } from "next/font/google";
+import { LiveGate } from "@/components/LiveGate";
 import "./globals.css";
 
 const inter = Inter({
@@ -28,7 +29,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         className="min-h-full flex flex-col bg-[#141414] text-slate-100 selection:bg-[#7C4DFF]/30 antialiased"
         suppressHydrationWarning
       >
-        {children}
+        <LiveGate>{children}</LiveGate>
       </body>
     </html>
   );

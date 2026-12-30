@@ -5,8 +5,13 @@ import React from 'react';
 export const GAME_NAME = 'TRADER';
 export const BRAND_NAME = 'BETADRiX';
 
-export const MIN_BET = 0.1;
-export const MAX_BET = 500;
+export let MIN_BET = 0.1;
+export let MAX_BET = 500;
+/** Real play uses the server's limits. */
+export function setBetLimits(min: number, max: number): void {
+  MIN_BET = min;
+  MAX_BET = max;
+}
 
 export function formatMoney(value: number): string {
   return value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
