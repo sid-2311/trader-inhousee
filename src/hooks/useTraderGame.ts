@@ -158,6 +158,8 @@ export function useTraderGame(options?: UseTraderGameOptions) {
   const slot1Ref = useRef<BetSlotState>(slot1);
   const slot2Ref = useRef<BetSlotState>(slot2);
   const cashOutRef = useRef<(slotId: SlotId) => void>(() => {});
+  // Real play: true when the server has started this round, false when it refused to
+  const launchedRef = useRef<Promise<boolean>>(Promise.resolve(false));
 
   // UI event bus (round_waiting, round_step, round_crash, bet_placed, bet_cashed_out, bet_lost)
   const listenersRef = useRef<Set<(event: TraderGameEvent) => void>>(new Set());
@@ -597,6 +599,8 @@ export function useTraderGame(options?: UseTraderGameOptions) {
 
   // Launch the live round
   const launchLiveRound = useCallback(async () => {
+    let launched: (ok: boolean) => void = () => {};
+    launchedRef.current = new Promise((resolve) => { launched = resolve; });
     setPhase('LIVE');
     if (liveRef.current) {
       // Bets still on their way to the server, or being taken back from it, belong to this round.
@@ -606,17 +610,17 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         for (let failed = false; ; failed = true) {
           try {
             await liveCall('/play/trader/launch', { roundId: serverRound });
+            launched(true);
             if (failed) showLiveError(null);
             break;
           } catch (err) {
             showLiveError((err as Error).message);
             if (err instanceof LiveError && err.refused) {
-              // The round is cancelled and the server returns its bets, so they are back in the balance.
-              const returned = [slot1Ref.current, slot2Ref.current].reduce((sum, s) => sum + (s.status === 'ACTIVE' ? s.amount : 0), 0);
-              balanceRef.current = Number((balanceRef.current + returned).toFixed(2));
-              setBalance(balanceRef.current);
+              // The round is cancelled and the server returns its bets.
+              launched(false);
               liveRoundRef.current = null;
               finishRound();
+              void askBalance();
               return;
             }
             // No answer: asking again is safe, and the bets wait for it.
@@ -632,7 +636,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
       engineRef.current.startLive();
     }
     startSimulationLoop();
-  }, [finishRound, setPhase, showLiveError, startSimulationLoop, startLiveLoop]);
+  }, [askBalance, finishRound, setPhase, showLiveError, startSimulationLoop, startLiveLoop]);
 
   // Initialize a completely new round with clean roundId and economics snapshot
   const initNewRound = useCallback((overrideEconomics?: TraderEconomics) => {
@@ -990,9 +994,11 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         const update = (status: BetSlotState['status']) => (prev: BetSlotState): BetSlotState => ({ ...prev, status });
         if (slotId === 'slot1') setSlot1(update('CASHOUT_PENDING'));
         else setSlot2(update('CASHOUT_PENDING'));
-        liveCall<{ position: LivePosition; balance: number }>('/play/trader/cashout', { roundId: serverRound, slot: slotId })
+        // A click in the moment before the server has started the round counts too.
+        launchedRef.current
+          .then((ok) => (ok ? liveCall<{ position: LivePosition; balance: number }>('/play/trader/cashout', { roundId: serverRound, slot: slotId }) : null))
           .then((r) => {
-            if (!stillWaiting()) return;
+            if (!r || !stillWaiting()) return;
             showBalance(r.balance);
             markCashedOut(slotId, r.position);
           })
