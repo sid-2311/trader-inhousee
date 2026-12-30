@@ -5,6 +5,7 @@ export type SlotId = 'slot1' | 'slot2';
 export type SlotStatus =
   | 'EMPTY'
   | 'BET_PENDING'
+  | 'BET_CHECKING' // the answer to the bet got lost, so the server is asked to take it back
   | 'ACTIVE'
   | 'CASHOUT_PENDING'
   | 'CASHED_OUT'

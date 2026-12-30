@@ -255,26 +255,29 @@ export const TraderGame: React.FC<TraderGameProps> = ({ forceEmbedded }) => {
         </main>
       </div>
 
-      {liveError && (
-        <p role="alert" className="fixed z-50 top-4 left-1/2 -translate-x-1/2 rounded-full bg-red-600/90 px-4 py-1.5 text-sm text-white shadow-2xl">
-          {liveError}
-        </p>
-      )}
+      {/* Below the top bar, so that no message covers the balance */}
+      <div className="fixed z-50 top-16 inset-x-2 flex flex-col items-center gap-2 pointer-events-none">
+        {liveError && (
+          <p role="alert" className="rounded-2xl bg-red-600 px-4 py-1.5 text-center text-sm text-white shadow-2xl">
+            {liveError}
+          </p>
+        )}
 
-      {toast && (
-        <div
-          key={toast.id}
-          role="status"
-          className="fixed z-50 top-4 left-1/2 -translate-x-1/2 flex items-center gap-3 pl-4 pr-3 py-2 rounded-full bg-[#1F7A47] shadow-2xl ring-1 ring-[#28C76F]/60 animate-toast-in"
-        >
-          <span className="text-sm text-white/90">
-            You cashed out at <b className="text-white">{toast.multiplier.toFixed(2)}x</b>
-          </span>
-          <span className="px-3 py-1 rounded-full bg-[#28C76F] text-sm font-extrabold text-white tabular-nums">
-            +{formatMoney(toast.payout)} {currency}
-          </span>
-        </div>
-      )}
+        {toast && (
+          <div
+            key={toast.id}
+            role="status"
+            className="flex items-center gap-3 pl-4 pr-3 py-2 rounded-full bg-[#1F7A47] shadow-2xl ring-1 ring-[#28C76F]/60 animate-toast-in"
+          >
+            <span className="text-sm text-white/90">
+              You cashed out at <b className="text-white">{toast.multiplier.toFixed(2)}x</b>
+            </span>
+            <span className="px-3 py-1 rounded-full bg-[#28C76F] text-sm font-extrabold text-white tabular-nums">
+              +{formatMoney(toast.payout)} {currency}
+            </span>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

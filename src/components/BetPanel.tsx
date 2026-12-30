@@ -77,28 +77,39 @@ const NumberField: React.FC<{
   step?: number;
   min?: number;
   placeholder?: string;
-}> = ({ label, value, onChange, disabled, suffix, step = 1, min = 0, placeholder }) => (
-  <label className="flex items-center justify-between gap-2 text-[11px] text-[#9A9A9A]">
-    <span className="truncate">{label}</span>
-    <span className="flex items-center gap-1 shrink-0">
-      <input
-        type="number"
-        inputMode="decimal"
-        min={min}
-        step={step}
-        disabled={disabled}
-        value={value === 0 && placeholder ? '' : value}
-        placeholder={placeholder}
-        onChange={(e) => {
-          const n = parseFloat(e.target.value);
-          onChange(Number.isFinite(n) ? Math.max(min, n) : 0);
-        }}
-        className="w-20 h-7 px-2 rounded-lg bg-[#141414] text-white text-right font-semibold tabular-nums outline-none focus:ring-1 focus:ring-[#7C4DFF] disabled:opacity-50"
-      />
-      {suffix && <span className="w-7 text-[10px]">{suffix}</span>}
-    </span>
-  </label>
-);
+}> = ({ label, value, onChange, disabled, suffix, step = 1, min = 0, placeholder }) => {
+  // What is being typed. It counts when the player leaves the field, so an empty field stays empty until then.
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <label className="flex items-center justify-between gap-2 text-[11px] text-[#9A9A9A]">
+      <span className="truncate">{label}</span>
+      <span className="flex items-center gap-1 shrink-0">
+        <input
+          type="number"
+          inputMode="decimal"
+          min={min}
+          step={step}
+          disabled={disabled}
+          value={draft ?? (value === 0 && placeholder ? '' : value)}
+          placeholder={placeholder}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => {
+            if (draft === null) return;
+            const n = parseFloat(draft);
+            if (Number.isFinite(n)) onChange(Math.max(min, n));
+            else if (placeholder) onChange(0);
+            setDraft(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+          }}
+          className="w-20 h-7 px-2 rounded-lg bg-[#141414] text-white text-right font-semibold tabular-nums outline-none focus:ring-1 focus:ring-[#7C4DFF] disabled:opacity-50"
+        />
+        {suffix && <span className="w-7 text-[10px]">{suffix}</span>}
+      </span>
+    </label>
+  );
+};
 
 function Segmented<T extends string>({
   options,
@@ -307,6 +318,13 @@ export const BetPanel: React.FC<BetPanelProps> = ({
       <button type="button" disabled className={`${baseBtn} bg-[#F7931E]/70`}>
         <span className="text-xl">CASHING OUT</span>
         <span className="text-xs font-semibold opacity-90">Confirming…</span>
+      </button>
+    );
+  } else if (status === 'BET_CHECKING') {
+    action = (
+      <button type="button" disabled className={`${baseBtn} bg-[#3A3A3A] text-[#9A9A9A]`}>
+        <span className="text-lg">PLEASE WAIT</span>
+        <span className="text-xs font-semibold opacity-80">Checking your last bet…</span>
       </button>
     );
   } else if (status === 'BET_PENDING' || status === 'ACTIVE') {

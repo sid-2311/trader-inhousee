@@ -28,12 +28,23 @@ const originOf = (url: string) => {
 /** Servers the token may be sent to, separated by spaces or commas. Not set: the one in the address. */
 const API_ORIGINS = (process.env.NEXT_PUBLIC_API_ORIGIN ?? '').split(/[\s,]+/).filter(Boolean).map(originOf);
 
-/** `refused`: the server answered and said no, so sending the same again won't help. */
 export class LiveError extends Error {
+  /** The server answered and said no, so sending the same again won't help. */
   readonly refused: boolean;
-  constructor(message: string, refused = false) {
+  /** The HTTP status, or 0 when nothing came back. */
+  readonly status: number;
+  /** The server's word for what went wrong, or null when the answer did not come from the game server. */
+  readonly code: string | null;
+  constructor(message: string, { refused = false, status = 0, code = null as string | null } = {}) {
     super(message);
     this.refused = refused;
+    this.status = status;
+    this.code = code;
+  }
+
+  /** The server may have done what it was asked: its answer got lost, or it broke down on the way. */
+  get uncertain(): boolean {
+    return this.code === null || this.code === 'SERVER_ERROR';
   }
 }
 
@@ -43,7 +54,7 @@ export const liveCurrency = () => param('currency') ?? 'INR';
 export async function liveCall<T>(path: string, body: unknown = {}): Promise<T> {
   const url = `${param('api')}${path}`;
   if (API_ORIGINS.length && (!originOf(url) || !API_ORIGINS.includes(originOf(url)))) {
-    throw new LiveError("This game can't use that server. Open it again from your casino site.", true);
+    throw new LiveError("This game can't use that server. Open it again from your casino site.", { refused: true, code: 'WRONG_SERVER' });
   }
   let res: Response;
   try {
@@ -55,11 +66,14 @@ export async function liveCall<T>(path: string, body: unknown = {}): Promise<T> 
   } catch {
     throw new LiveError("Can't reach the server. Check your connection.");
   }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new LiveError(data.message ?? 'Something went wrong.', res.status < 500 && res.status !== 408 && res.status !== 429);
-  }
-  return data as T;
+  // Null when the connection broke halfway, or when something in front of the server answered.
+  const data = await res.json().catch(() => null);
+  if (res.ok && data) return data as T;
+  throw new LiveError(data?.message ?? 'Something went wrong.', {
+    refused: !res.ok && res.status < 500 && res.status !== 408 && res.status !== 429,
+    status: res.status,
+    code: data?.code ?? null,
+  });
 }
 
 export const startLiveSession = () => liveCall<LiveSession>('/play/session');

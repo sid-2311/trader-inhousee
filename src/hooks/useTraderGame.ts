@@ -51,8 +51,13 @@ interface LiveTick {
 
 /** How often the chart asks the server for the latest bar during real play. */
 const LIVE_TICK_MS = 300;
-/** Wait before asking again when a launch got no answer. */
+/** Wait before asking again when a launch or a bet got no answer. */
 const LIVE_RETRY_MS = 2000;
+const retryPause = () => new Promise((resolve) => setTimeout(resolve, LIVE_RETRY_MS));
+/** How long a message stays: enough to read the longest one twice. */
+const LIVE_ERROR_MS = 7000;
+/** A player who comes back to the page gets a fresh balance, at most this often. */
+const BALANCE_EVERY_MS = 5000;
 
 export interface UseTraderGameOptions {
   forceEmbedded?: boolean;
@@ -144,6 +149,11 @@ export function useTraderGame(options?: UseTraderGameOptions) {
   const liveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const limitsRef = useRef<{ min: number; max: number }>({ min: 0.1, max: 500 });
   const [liveError, setLiveError] = useState<string | null>(null);
+  const liveErrorTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // Counts the balances shown and asked for, so an answer that comes too late is not used
+  const balanceTurnRef = useRef<number>(0);
+  const balanceWantedRef = useRef<boolean>(false);
+  const balanceAskedAtRef = useRef<number>(0);
 
   const slot1Ref = useRef<BetSlotState>(slot1);
   const slot2Ref = useRef<BetSlotState>(slot2);
@@ -244,6 +254,54 @@ export function useTraderGame(options?: UseTraderGameOptions) {
   // Clean all timers on unmount
   useEffect(() => clearRoundTimers, [clearRoundTimers]);
 
+  // Shows a message for a while. Shown again it stays longer, and until the game is connected it stays for good.
+  const showLiveError = useCallback((message: string | null) => {
+    clearTimeout(liveErrorTimerRef.current);
+    setLiveError(message);
+    if (message && isInitializedRef.current) liveErrorTimerRef.current = setTimeout(() => setLiveError(null), LIVE_ERROR_MS);
+  }, []);
+
+  // Real play: a balance the server sent
+  const showBalance = useCallback((value: number) => {
+    balanceTurnRef.current += 1;
+    balanceRef.current = value;
+    setBalance(value);
+  }, []);
+
+  // Real play: asks what the player really has. Without an answer the balance on screen stays.
+  const askBalance = useCallback(async () => {
+    const turn = ++balanceTurnRef.current;
+    balanceAskedAtRef.current = Date.now();
+    try {
+      const r = await liveCall<{ balance: number }>('/play/balance');
+      if (turn === balanceTurnRef.current) showBalance(r.balance);
+    } catch {}
+  }, [showBalance]);
+
+  // Asks once for a player who came back, but not while a bet is on its way or its market runs
+  const askWantedBalance = useCallback(() => {
+    const running = liveRoundRef.current !== null && phaseRef.current !== 'BETTING';
+    if (!balanceWantedRef.current || running || livePendingRef.current.size > 0) return;
+    balanceWantedRef.current = false;
+    void askBalance();
+  }, [askBalance]);
+
+  // The player may have paid in at the casino in the meantime
+  useEffect(() => {
+    const onReturn = () => {
+      if (!liveRef.current || !isInitializedRef.current || document.hidden) return;
+      if (Date.now() - balanceAskedAtRef.current < BALANCE_EVERY_MS) return;
+      balanceWantedRef.current = true;
+      askWantedBalance();
+    };
+    window.addEventListener('focus', onReturn);
+    document.addEventListener('visibilitychange', onReturn);
+    return () => {
+      window.removeEventListener('focus', onReturn);
+      document.removeEventListener('visibilitychange', onReturn);
+    };
+  }, [askWantedBalance]);
+
   // Empty the slots and begin the next betting round
   const finishRound = useCallback(() => {
     setPhase('SETTLED');
@@ -267,8 +325,9 @@ export function useTraderGame(options?: UseTraderGameOptions) {
     setSlot1(resetSlot);
     setSlot2(resetSlot);
 
+    askWantedBalance();
     initNewRound();
-  }, [setPhase]);
+  }, [askWantedBalance, setPhase]);
 
   // Handle market crash event (authoritative atomic execution)
   // resultMultiplier is the last bar shown before the crash; it is what the history strip displays
@@ -485,11 +544,10 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         try {
           const tick = await liveCall<LiveTick>('/play/trader/tick', { roundId: serverRound });
           if (phaseRef.current !== 'LIVE' || liveTimerRef.current !== timer) return;
-          if (failed) setLiveError(null);
+          if (failed) showLiveError(null);
           failed = false;
 
-          setBalance(tick.balance);
-          balanceRef.current = tick.balance;
+          showBalance(tick.balance);
           for (const position of tick.positions) {
             const slot = position.slot === 'slot1' ? slot1Ref.current : slot2Ref.current;
             // The round is over, so there is nothing to wait for: the server's result counts.
@@ -519,7 +577,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
           }
         } catch (err) {
           if (liveTimerRef.current !== timer) return;
-          setLiveError((err as Error).message);
+          showLiveError((err as Error).message);
           failed = true;
           if (err instanceof LiveError && err.refused) {
             // The server is done with this round or this game, so waiting for a crash would never end.
@@ -534,24 +592,24 @@ export function useTraderGame(options?: UseTraderGameOptions) {
       }, LIVE_TICK_MS);
       liveTimerRef.current = timer;
     },
-    [emit, finishRound, handleMarketCrash, markCashedOut]
+    [emit, finishRound, handleMarketCrash, markCashedOut, showBalance, showLiveError]
   );
 
   // Launch the live round
   const launchLiveRound = useCallback(async () => {
     setPhase('LIVE');
     if (liveRef.current) {
-      // Bets still on their way to the server belong to this round.
+      // Bets still on their way to the server, or being taken back from it, belong to this round.
       await Promise.all(livePendingRef.current);
       const serverRound = liveRoundRef.current;
       if (serverRound) {
         for (let failed = false; ; failed = true) {
           try {
             await liveCall('/play/trader/launch', { roundId: serverRound });
-            if (failed) setLiveError(null);
+            if (failed) showLiveError(null);
             break;
           } catch (err) {
-            setLiveError((err as Error).message);
+            showLiveError((err as Error).message);
             if (err instanceof LiveError && err.refused) {
               // The round is cancelled and the server returns its bets, so they are back in the balance.
               const returned = [slot1Ref.current, slot2Ref.current].reduce((sum, s) => sum + (s.status === 'ACTIVE' ? s.amount : 0), 0);
@@ -562,7 +620,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
               return;
             }
             // No answer: asking again is safe, and the bets wait for it.
-            await new Promise((resolve) => setTimeout(resolve, LIVE_RETRY_MS));
+            await retryPause();
           }
         }
         startLiveLoop(serverRound);
@@ -574,7 +632,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
       engineRef.current.startLive();
     }
     startSimulationLoop();
-  }, [finishRound, setPhase, startSimulationLoop, startLiveLoop]);
+  }, [finishRound, setPhase, showLiveError, startSimulationLoop, startLiveLoop]);
 
   // Initialize a completely new round with clean roundId and economics snapshot
   const initNewRound = useCallback((overrideEconomics?: TraderEconomics) => {
@@ -650,8 +708,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
           const withinLimits = (prev: BetSlotState): BetSlotState => ({ ...prev, amount: clampBet(prev.amount) });
           setSlot1(withinLimits);
           setSlot2(withinLimits);
-          setBalance(s.balance);
-          balanceRef.current = s.balance;
+          showBalance(s.balance);
           setCurrency(s.currency);
           setPlayerName(s.player.username);
           const econ: TraderEconomics = { houseEdge: Number((100 - s.game.rtp).toFixed(2)), version: 1 };
@@ -661,7 +718,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
           setIsInitialized(true);
           isInitializedRef.current = true;
         })
-        .catch((err: Error) => setLiveError(err.message));
+        .catch((err: Error) => showLiveError(err.message));
       initNewRound();
       return clearRoundTimers;
     }
@@ -716,7 +773,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
       initNewRound();
       return clearRoundTimers;
     }
-  }, [clearRoundTimers, initNewRound, options?.forceEmbedded, postToHost]);
+  }, [clearRoundTimers, initNewRound, options?.forceEmbedded, postToHost, showBalance, showLiveError]);
 
   // Keep balanceRef updated
   useEffect(() => {
@@ -741,6 +798,44 @@ export function useTraderGame(options?: UseTraderGameOptions) {
     setSoundMuted(muted);
   }, []);
 
+  // Real play: this slot has no bet at the server, so it can bet again
+  const freeSlot = useCallback((slotId: SlotId) => {
+    const update = (prev: BetSlotState): BetSlotState => ({ ...prev, status: 'EMPTY', requestId: null });
+    const ref = slotId === 'slot1' ? slot1Ref : slot2Ref;
+    ref.current = update(ref.current);
+    if (slotId === 'slot1') setSlot1(update);
+    else setSlot2(update);
+  }, []);
+
+  // Real play: the answer to a bet got lost, so the server may hold it. Asks for it back until the server has answered.
+  const takeBackBet = useCallback(
+    async (slotId: SlotId) => {
+      for (;;) {
+        await retryPause();
+        const roundBefore = liveRoundRef.current;
+        try {
+          const r = await liveCall<{ balance: number; roundOpen: boolean }>('/play/trader/cancel', { slot: slotId });
+          showBalance(r.balance);
+          // A round the other slot opened while this answer was on its way is still open.
+          if (!r.roundOpen && roundBefore && liveRoundRef.current === roundBefore) {
+            liveRoundRef.current = null;
+            freeSlot(slotId === 'slot1' ? 'slot2' : 'slot1');
+            void askBalance(); // the other bet may still be on its way back
+            showLiveError('This round was cancelled and your bets went back. You can bet again.');
+          } else {
+            showLiveError('Your last bet was cancelled. You can bet again.');
+          }
+          return;
+        } catch (err) {
+          showLiveError((err as Error).message);
+          // The game is closed for this player. The server returns bets that have not started.
+          if (err instanceof LiveError && err.status === 401) return;
+        }
+      }
+    },
+    [askBalance, freeSlot, showBalance, showLiveError]
+  );
+
   // User Action: Place Bet for Slot 1 or Slot 2
   const placeBet = useCallback(
     (slotId: SlotId, amount: number) => {
@@ -760,7 +855,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
       }
       const roundedAmount = Number(amount.toFixed(2));
       if (roundedAmount < limitsRef.current.min || roundedAmount > limitsRef.current.max) {
-        if (liveRef.current) setLiveError(`Bets are ${limitsRef.current.min} to ${limitsRef.current.max}.`);
+        if (liveRef.current) showLiveError(`Bets are ${limitsRef.current.min} to ${limitsRef.current.max}.`);
         return;
       }
 
@@ -790,7 +885,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         const ref = slotId === 'slot1' ? slot1Ref : slot2Ref;
         ref.current = { ...ref.current, amount: roundedAmount, status: 'BET_PENDING', requestId, transactionId, roundId: activeRound };
         updateSlot((prev) => ({ ...prev, amount: roundedAmount, status: 'BET_PENDING', requestId, transactionId, roundId: activeRound }));
-        setLiveError(null);
+        showLiveError(null);
 
         const request = liveCall<{ roundId: string; balance: number }>('/play/trader/bet', {
           amount: roundedAmount,
@@ -800,23 +895,27 @@ export function useTraderGame(options?: UseTraderGameOptions) {
           .then((r) => {
             pendingRequestsRef.current.delete(requestId);
             liveRoundRef.current = r.roundId;
-            setBalance(r.balance);
-            balanceRef.current = r.balance;
+            showBalance(r.balance);
             activeWagersRef.current.set(requestId, { roundId: activeRound, slotId, amount: roundedAmount });
             ref.current.status = 'ACTIVE';
             updateSlot((prev) => ({ ...prev, status: 'ACTIVE' }));
             soundManager.playBetAccepted();
             emit({ type: 'bet_placed', roundId: activeRound, slotId, amount: roundedAmount });
           })
-          .catch((err: Error) => {
+          .catch(async (err: Error) => {
             pendingRequestsRef.current.delete(requestId);
-            ref.current.status = 'EMPTY';
-            ref.current.requestId = null;
-            updateSlot((prev) => ({ ...prev, status: 'EMPTY', requestId: null }));
-            setLiveError(err.message);
+            showLiveError(err.message);
+            if (err instanceof LiveError && err.uncertain) {
+              ref.current.status = 'BET_CHECKING';
+              updateSlot((prev) => ({ ...prev, status: 'BET_CHECKING' }));
+              await takeBackBet(slotId);
+            }
+            freeSlot(slotId);
+            if (err instanceof LiveError && err.code === 'INSUFFICIENT_FUNDS') void askBalance();
           })
           .finally(() => {
             livePendingRef.current.delete(request);
+            askWantedBalance();
           });
         livePendingRef.current.add(request);
       } else if (isEmbeddedRef.current) {
@@ -867,7 +966,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         emit({ type: 'bet_placed', roundId: activeRound, slotId, amount: roundedAmount });
       }
     },
-    [emit, postToHost]
+    [askBalance, askWantedBalance, emit, freeSlot, postToHost, showBalance, showLiveError, takeBackBet]
   );
 
   // User Action: Cash Out for Slot 1 or Slot 2
@@ -894,12 +993,11 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         liveCall<{ position: LivePosition; balance: number }>('/play/trader/cashout', { roundId: serverRound, slot: slotId })
           .then((r) => {
             if (!stillWaiting()) return;
-            setBalance(r.balance);
-            balanceRef.current = r.balance;
+            showBalance(r.balance);
             markCashedOut(slotId, r.position);
           })
           .catch((err: Error) => {
-            setLiveError(err.message);
+            showLiveError(err.message);
             if (!stillWaiting()) return;
             // Refused by the server, for example just after a crash: the bet stays open.
             ref.current.status = 'ACTIVE';
@@ -968,7 +1066,7 @@ export function useTraderGame(options?: UseTraderGameOptions) {
         activeWagersRef.current.delete(reqId);
       }
     },
-    [emit, postToHost, markCashedOut]
+    [emit, postToHost, markCashedOut, showBalance, showLiveError]
   );
 
   useEffect(() => {
